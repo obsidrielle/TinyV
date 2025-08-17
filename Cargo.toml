@@ -1,0 +1,9 @@
+[package]
+name = "TinyV"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.99"
+derive_more = { version = "2.0.1", features = ["from"] }
+elf = "0.8.0"
