@@ -1,14 +1,18 @@
+use std::arch::x86_64::_mm256_castpd128_pd256;
 use anyhow::anyhow;
 use elf::abi::PT_LOAD;
 use elf::ElfBytes;
-use crate::inst::{sign_extend_x_to_32, take_u32_partial, IInst, Inst, SInst};
+use crate::csr::CSR;
+use crate::inst::{sign_extend_x_to_32, take_u32_partial, Ecall, IInst, Inst, SInst};
+use crate::trap::Trap;
 
-#[derive(Default)]
 pub struct Emulator {
-    base: usize,
+    pub base: usize,
     registers: [u32; 32],
+    csrs: [u32; 4096],
     pc: usize,
-    memory: Vec<u8>,
+    pub memory: Vec<u8>,
+    pub write_addr: usize,
 }
 
 macro_rules! r_inst_op {
@@ -51,7 +55,17 @@ macro_rules! b_inst_op {
     };
 }
 
-macro_rules! signed_from_bytes {
+macro_rules! csr_inst_op {
+    ($this:expr, $inst:expr, $ex:expr) => {
+        {
+            // inst.imm is csr index
+            let t = $this.csrs[$inst.imm as usize];
+
+        }
+    };
+}
+
+macro_rules! from_bytes_ext {
     ($signed_ty:ty, $unsigned_ty:ty, $bytes:expr, $sign:expr) => {
         if $sign {
             <$signed_ty>::from_le_bytes($bytes.try_into().unwrap()) as i32 as u32
@@ -61,16 +75,20 @@ macro_rules! signed_from_bytes {
     };
 }
 
+
 impl Emulator {
     pub fn new(base: usize, mem_size: usize) -> Self {
         Self {
             base,
+            registers: [0; 32],
             memory: vec![0; mem_size],
-            ..Default::default()
+            csrs: [0; 4096],
+            pc: 0,
+            write_addr: 0,
         }
     }
 
-    fn register_mut(&mut self, index: u8) -> &mut u32 {
+    pub fn register_mut(&mut self, index: u8) -> &mut u32 {
         &mut self.registers[index as usize]
     }
 
@@ -83,6 +101,7 @@ impl Emulator {
         let offset = sign_extend_x_to_32(inst.imm as u32, 12) as u32;
         let effective_addr = base.wrapping_add(offset);
 
+        println!("effective addr: {effective_addr:x}");
         let addr = effective_addr.checked_sub(self.base as u32).expect("Memory access out of bounds") as usize;
         if self.memory.len() <= addr {
             self.memory.resize(addr + 1, 0);
@@ -91,9 +110,9 @@ impl Emulator {
         let rd = &mut self.registers[inst.rd as usize];
         let bytes = &self.memory[addr..addr+length];
         match length {
-            1 => *rd = signed_from_bytes!(i8, u8, bytes, signed),
-            2 => *rd = signed_from_bytes!(i16, u16, bytes, signed),
-            4 => *rd = signed_from_bytes!(i32, u32, bytes, signed),
+            1 => *rd = from_bytes_ext!(i8, u8, bytes, signed),
+            2 => *rd = from_bytes_ext!(i16, u16, bytes, signed),
+            4 => *rd = from_bytes_ext!(i32, u32, bytes, signed),
             _ => panic!("unexpected length: {length}"),
         }
     }
@@ -102,6 +121,21 @@ impl Emulator {
         let base_addr = self.register_value(inst.rs1);
         let offset = sign_extend_x_to_32(inst.imm as u32, 12);
         let effective_addr = base_addr.wrapping_add(offset as u32);
+
+        println!("effective addr: {effective_addr:x}");
+        match effective_addr {
+            0xFFFF0000 => {
+                println!("Exit");
+                Ecall::handle_exit(self);
+                return;
+            }
+            0xFFFF0008 => {
+                Ecall::handle_write(self);
+                return;
+            }
+            _ => {}
+        }
+
         let addr = (effective_addr as usize).checked_sub(self.base).expect("Memory access out of bounds");
 
         let rs2 = self.register_value(inst.rs2);
@@ -115,7 +149,7 @@ impl Emulator {
         mem.copy_from_slice(bytes)
     }
 
-    pub fn execute_one_inst(&mut self, inst: Inst) {
+    fn execute_one_inst(&mut self, inst: Inst) -> Result<(), Trap> {
         match inst {
             Inst::ADD(inst) => r_inst_op!(self, inst, +),
             Inst::SUB(inst) => r_inst_op!(self, inst, -),
@@ -195,13 +229,69 @@ impl Emulator {
             }
             Inst::LUI(inst) => *self.register_mut(inst.rd) = inst.imm << 12,
             Inst::AUIPC(inst) => *self.register_mut(inst.rd) = (self.pc as u32).wrapping_add(inst.imm << 12),
+            Inst::ECALL => return Err(Trap::EcallFromUMode),
+            Inst::EBREAK => self.execute_ebreak(),
+            Inst::CSRRWI(inst) => {
+                let t = self.csrs[inst.imm as usize];
+                self.csrs[inst.imm as usize] = inst.rs1 as u32;
+
+                // we can write inst.rd although rd is zero, because we will reset it.
+                *self.register_mut(inst.rd) = t;
+            }
+            Inst::CSRRSI(inst) => {
+                let t = self.csrs[inst.imm as usize];
+                self.csrs[inst.imm as usize] = t | inst.rs1 as u32;
+                *self.register_mut(inst.rd) = t;
+            }
+            Inst::CSRRCI(inst) => {
+                let t = self.csrs[inst.imm as usize];
+                self.csrs[inst.imm as usize] = t & !inst.rs1 as u32;
+                *self.register_mut(inst.rd) = t;
+            }
+            Inst::CSRRW(inst) => {
+                let t = self.csrs[inst.imm as usize];
+                let rs1 = self.register_value(inst.rs1);
+                self.csrs[inst.imm as usize] = rs1;
+                *self.register_mut(inst.rd) = t;
+            }
+            Inst::CSRRS(inst) => {
+                let t = self.csrs[inst.imm as usize];
+                let rs1 = self.register_value(inst.rs1);
+                self.csrs[inst.imm as usize] = t | rs1;
+                *self.register_mut(inst.rd) = t;
+            }
+            Inst::CSRRC(inst) => {
+                let t = self.csrs[inst.imm as usize];
+                let rs1 = self.register_value(inst.rs1);
+                self.csrs[inst.imm as usize] = t & !rs1;
+                *self.register_mut(inst.rd) = t;
+            }
+            Inst::MRET(_) => self.recover_from_trap(),
         }
 
         self.pc = self.pc.wrapping_add(4);
         self.registers[0] = 0;
+        Ok(())
     }
 
-    pub fn load_elf(&mut self, elf_data: &[u8]) -> anyhow::Result<()> {
+    fn write_csr(&mut self, csr: CSR, value: u32) {
+        self.csrs[csr as usize] = value;
+    }
+
+    fn read_csr(&mut self, csr: CSR) -> u32 {
+        self.csrs[csr as usize]
+    }
+
+    fn recover_from_trap(&mut self) {
+        let return_pc = self.read_csr(CSR::Mepc);
+        self.pc = return_pc as usize;
+    }
+
+    fn execute_ebreak(&mut self) {
+        println!("ebreak");
+    }
+
+    pub(crate) fn load_elf(&mut self, elf_data: &[u8]) -> anyhow::Result<()> {
         let file = ElfBytes::<elf::endian::AnyEndian>::minimal_parse(elf_data)?;
         self.pc = file.ehdr.e_entry as usize;
 
@@ -225,9 +315,33 @@ impl Emulator {
             }
         }
 
-        let stack_top = self.memory.len();
-        self.registers[2] = (self.base + stack_top) as u32;
         Ok(())
+    }
+
+    fn handle_trap(&mut self, trap: Trap) {
+        // save current pc when occurring interrupt.
+        let trap_pc = self.pc;
+
+        // record the cause into mcause.
+        let cause_code = match trap {
+            Trap::IllegalInstruction(_) => 2,
+            Trap::EcallFromUMode => 8, // U-Mode ECALL
+        };
+        self.write_csr(CSR::Mcause, cause_code);
+
+        // record current pc into mepc.
+        self.write_csr(CSR::Mepc, trap_pc as u32);
+
+        // (optional) record extra message into mtval.
+        if let Trap::IllegalInstruction(inst_val) = trap {
+            self.write_csr(CSR::Mtval, inst_val as u32);
+        }
+
+        // (optional) update the status of mstatus (skip).
+
+        // get the handler's addr and jump to there.
+        let handler_addr = self.read_csr(CSR::Mtvec);
+        self.pc = handler_addr as usize;
     }
 
     pub fn disassemble(&self, start_addr: usize, count: usize) {
@@ -269,9 +383,12 @@ impl Emulator {
     pub fn execute(&mut self) {
         loop {
             let inst = self.fetch();
-            println!("current inst: {:?}", inst);
-            self.execute_one_inst(inst);
-            println!("current pc: {:x?}", self.pc);
+            // println!("current inst: {:?}", inst);
+            if let Err(trap) = self.execute_one_inst(inst) {
+                self.handle_trap(trap);
+            }
+            // println!("current pc: {:x?}", self.pc);
+
 
             if self.pc == 0 {
                 println!("All done! We will poweroff!");

@@ -1,6 +1,7 @@
 mod raw;
 mod ecall;
 
+pub use ecall::*;
 pub use raw::*;
 
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +59,24 @@ pub enum Inst {
 
     // 0x6F
     JAL(JInst),
+
+    // 0x73
+    ECALL,
+    EBREAK,
+
+    // 0x73
+    // | csr (12 bits) | rs1/uimm | funct3 | rd    | opcode (7 bits) |
+    // |---------------|----------|--------|-------|-----------------|
+    // | 31-20         | 19-15    | 14-12  | 11-7  | 6-0             |
+    CSRRW(IInst), // funct3 == 0b001
+    CSRRS(IInst), // funct3 == 0b010
+    CSRRC(IInst), // funct3 == 0b011
+    CSRRWI(IInst), // funct3 == 0b101
+    CSRRSI(IInst), // funct3 == 0b110
+    CSRRCI(IInst), // funct3 == 0b111
+
+    // 0x73
+    MRET(IInst), // funct3 == 0, imm == 0x302
 }
 
 impl From<u32> for Inst {
@@ -139,6 +158,20 @@ impl From<u32> for Inst {
             0x37 => Self::LUI(UInst::from(value)),
             0x17 => Self::AUIPC(UInst::from(value)),
             0x6F => Self::JAL(JInst::from(value)),
+            0x73 => {
+                let i_inst = IInst::from(value);
+                match (i_inst.funct3, i_inst.imm) {
+                    (0x00, 0) => Self::ECALL,
+                    (0x00, 1) => Self::EBREAK,
+                    (0b001, _) => Self::CSRRW(i_inst),
+                    (0b010, _) => Self::CSRRS(i_inst),
+                    (0b011, _) => Self::CSRRC(i_inst),
+                    (0b101, _) => Self::CSRRWI(i_inst),
+                    (0b110, _) => Self::CSRRSI(i_inst),
+                    (0b111, _) => Self::CSRRCI(i_inst),
+                    (0x00, 0x302) => Self::MRET(i_inst), _ => panic!("Unknown SYSTEM inst: {i_inst:#?}")
+                }
+            }
             _ => {
                 eprintln!("\n--- PANIC DETAILS ---");
                 eprintln!("Panic occurred while decoding instruction word.");

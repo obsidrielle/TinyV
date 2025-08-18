@@ -202,7 +202,7 @@ impl From<u32> for UInst {
         Self {
             opcode: take_u32_partial(value, 0, 6) as u8,
             rd:     take_u32_partial(value, 7, 11) as u8,
-            imm:    imm_raw << 12,
+            imm:    imm_raw,
         }
     }
 }

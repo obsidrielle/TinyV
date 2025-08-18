@@ -1,8 +1,11 @@
+use std::env::args;
 use std::fs;
 use crate::emulator::Emulator;
 
 pub mod inst;
 mod emulator;
+mod trap;
+mod csr;
 
 pub const ABI_NAMES: [&str; 32] = [
     "zero", //  x0  | Hard-wired zero           | --
@@ -40,9 +43,12 @@ pub const ABI_NAMES: [&str; 32] = [
 ];
 
 fn main() -> anyhow::Result<()> {
-    let mut emulator = Emulator::new(0x8000_0000, 128 * 1024 * 1024);
-    let elf_data = fs::read("/tmp/test.elf")?;
+    let args = args().collect::<Vec<_>>();
 
+    let mut emulator = Emulator::new(0x8000_0000, 128 * 1024 * 1024);
+    let elf_data = fs::read(&args[1])?;
+
+    println!("loaded {}", &args[1]);
     emulator.load_elf(&elf_data)?;
     emulator.execute();
     Ok(())
